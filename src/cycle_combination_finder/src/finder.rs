@@ -124,14 +124,12 @@ impl SolutionExpansion {
 pub enum OrderValueConstraint<const N: usize> {
     #[default]
     None,
-    AtLeast(Int<U>),
     Exactly(Int<U>),
     Custom(fn(&OrderExps<N>) -> bool),
 }
 
 #[derive(Clone, Debug)]
 pub enum ValidatedOrderValueConstraint<const N: usize> {
-    AtLeast(u32),
     Exactly(u32),
     Custom(fn(&OrderExps<N>) -> bool),
 }
@@ -192,6 +190,8 @@ pub enum CycleCombinationFinderBuildError {
     InvalidMssBatchSize,
     #[error("Solution expansion limit must be non-zero")]
     InvalidSolutionExpansion,
+    #[error("There can be at most 64 custom order value constraints")]
+    TooManyOrderValueConstraints,
     #[error(
         "Optimality order ratios must be finite and >= 1.0, and a clamp's min must not exceed its \
          max."
@@ -656,17 +656,6 @@ impl<'pd, const N: usize>
                 OrderValueConstraint::Custom(f) => {
                     Some(Ok(ValidatedOrderValueConstraint::Custom(f)))
                 }
-                OrderValueConstraint::AtLeast(order_value_bigint) => {
-                    let i = possible_orders_except_one.partition_point(|possible_order| {
-                        let possible_order_bigint = *possible_order_to_bigint
-                            .entry(possible_order.order.clone())
-                            .or_insert_with_key(OrderExps::as_bigint);
-                        possible_order_bigint < order_value_bigint
-                    });
-                    Some(Ok(ValidatedOrderValueConstraint::AtLeast(
-                        possible_orders_len_cast(i),
-                    )))
-                }
                 OrderValueConstraint::Exactly(order_value_bigint) => {
                     let maybe_i = possible_orders_except_one.binary_search_by(|possible_order| {
                         let possible_order_bigint = possible_order_to_bigint
@@ -708,6 +697,19 @@ impl<'pd, const N: usize>
                 }
             })
             .collect::<Result<Box<[_]>, _>>()?;
+        if order_value_constraints
+            .iter()
+            .filter(|order_value_constraint| {
+                matches!(
+                    order_value_constraint,
+                    ValidatedOrderValueConstraint::Custom(_)
+                )
+            })
+            .count()
+            > 64
+        {
+            return Err(CycleCombinationFinderBuildError::TooManyOrderValueConstraints);
+        }
         Ok(CycleCombinationFinder {
             register_count,
             puzzle_def,
@@ -740,21 +742,6 @@ impl<const N: usize> CycleCombinationFinder<'_, N> {
     /// Panics if the optimality is [`Optimality::EQUIVALENT`], which is
     /// unimplemented.
     pub fn find(self) -> Result<CycleCombinations<N>, CycleCombinationFinderError<N>> {
-        // Make it such that every index corresponds to a valid possible order so we can
-        // make this assumption (an AtLeast constraint will be
-        // `self.possible_orders_except_one.len()` when set to a number larger
-        // than the maximum order).
-        for order_value_constraint in &self.order_value_constraints {
-            if let &ValidatedOrderValueConstraint::AtLeast(c) = order_value_constraint
-                && c == possible_orders_len_cast(self.possible_orders_except_one.len())
-            {
-                return Ok(CycleCombinations {
-                    cycle_combinations: vec![].into_boxed_slice(),
-                    possible_orders_except_one: self.possible_orders_except_one,
-                });
-            }
-        }
-
         let maybe_pool = self.num_cores.maybe_pool();
         let all_possible_registers = if self.optimality == Optimality::EQUIVALENT {
             unimplemented!()
